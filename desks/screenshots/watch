@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""The screenshots that pile up on your Mac, oldest first."""
+import json, os, subprocess, time
+
+run = lambda *a, **k: subprocess.run(a, capture_output=True, text=True, **k).stdout.strip()
+folder = os.path.realpath(os.path.expanduser(run('defaults', 'read', 'com.apple.screencapture', 'location') or '~/Desktop'))
+small = os.path.join(os.environ['DESK_STATE'], 'small.png')
+print('Screenshots in %s' % folder, flush=True)
+seen, marked = set(), {}
+while True:
+    pngs = [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith('.png')]
+    for f in pngs:
+        if f not in marked:   # macOS marks its screenshots, in every language
+            marked[f] = 'kMDItemIsScreenCapture' in run('xattr', f)
+    found = {f for f in pngs if marked[f]}
+    for f in sorted(found - seen, key=os.path.getmtime):
+        run('sips', '-Z', '1600', f, '--out', small)
+        day = time.strftime('%d %b %Y', time.localtime(os.path.getmtime(f)))
+        run('desk', 'add', input=json.dumps({'id': f, 'title': 'Keep this one?', 'name': os.path.basename(f), 'note': day, 'pictures': [small]}))
+    for f in seen - found:   # gone: you moved it yourself
+        run('desk', 'drop', f)
+    if found != seen:
+        print('%s  %d here' % (time.strftime('%H:%M'), len(found)), flush=True)
+    seen = found
+    time.sleep(5)

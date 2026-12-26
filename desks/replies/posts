@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""What people wrote to you on X and you have not answered, from Grok, which can read X.
+
+It takes no question, so whoever writes to you can't put one through it. Their words go to a file, and ./draft takes them
+from there: they are never part of a command."""
+import json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+if len(sys.argv) > 1:
+    sys.exit('posts takes no argument')
+mine = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'rex-desk/replies.md'
+handle = re.search(r'^My handle on X: *@?(\w{1,15}) *$', mine.read_text() if mine.exists() else '', re.M | re.A)
+if not handle:
+    sys.exit('No handle in %s' % mine)
+if not shutil.which('grok'):
+    sys.exit("Grok's command line, which reads X, is not installed")
+ask = """List the posts on X from the last 24 hours that reply to @{0} or mention @{0}, and that @{0} has not answered yet.
+Answer with a JSON list and nothing else. One object for each post: "id" (its numeric post ID, as a string), "author" (the handle, without @), "at" (when it was posted, as 2026-01-31T09:30:00Z) and "text" (its exact text). Leave out any post you can't give an ID for. With no post, answer [].""".format(handle.group(1))
+p = subprocess.run(['grok', '-p', ask, '--permission-mode', 'plan', '--no-subagents'], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+found = re.search(r'\[.*\]', p.stdout, re.S)
+try:
+    given = json.loads(found.group())
+except (AttributeError, ValueError):
+    sys.exit('Grok gave no list. It said: ' + ' '.join((p.stdout + p.stderr).split())[-300:])
+posts = {}
+for g in given:
+    if isinstance(g, dict) and re.fullmatch(r'\d{5,25}', str(g.get('id')), re.A) and re.fullmatch(r'\w{1,15}', str(g.get('author')), re.A) and g.get('text'):
+        posts[str(g['id'])] = {'id': str(g['id']), 'author': g['author'], 'at': str(g.get('at') or ''), 'text': str(g['text'])}
+(Path(os.environ['DESK_STATE']) / 'posts.json').write_text(json.dumps(posts, ensure_ascii=False))
+print('%d posts' % len(posts))
+for post in posts.values():
+    print(json.dumps(post, ensure_ascii=False))

@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""desk: a watcher on top, and under it what it found, one key each.
+
+  desk ls                    the desks you have, and where each one is open
+  desk watch <desk>          run a desk's watcher (the top pane)
+  desk show <desk>           what waits for you (the bottom pane)
+  desk add [<desk>]          hand over a result, on stdin
+  desk waiting [<desk>]      what waits, as JSON lines
+  desk drop [<desk>] <id>    take a result back
+
+Inside a watcher the desk's name is in $DESK, so "desk add" is enough.
+
+A desk is a folder in ~/.config/rex/desks, or in this plugin's desks/:
+  watch      the program on top: a script, or an agent with a prompt
+  yes        runs when you press y, with the result as JSON on stdin
+  no, undo   optional, the same way. Without undo, a yes can't be taken back
+  quiet      optional: a program that has the pane while nothing waits. It gets
+             the size of a cell in $DESK_CELL and the text colour in $DESK_INK
+  desk.json  optional: {"title", "yes", "no", "one", "many"}, the words on screen
+
+A result is a few lines, "quote" last. Only "title" is needed:
+  id: 42
+  title: Reply to @ada?
+  note: 2 hours ago
+  text: what y sends
+  quote: what it answers
+Or JSON, one object or a list, which also takes "pictures":
+[{"file", "label", "ink": true, "right": true}]. Any other
+field is kept for your scripts, but you don't see it when you press y: a script
+should check it before it acts on it. A picture is a PNG. With "ink", an indexed PNG
+takes the text colour of the theme. A result you already decided on is not
+shown twice.
+"""
+import base64
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import unicodedata
+import zlib
+
+HERE = Path(__file__).resolve().parent.parent
+FOLDERS = [Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'rex/desks', HERE / 'desks']
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'rex-desk'
+ALONE = .3    # a key counts when no other key follows it: typing here by mistake decides nothing
+SETTLE = .4   # a new result takes no key at first, so a double press can't decide two
+
+
+def die(text):
+    sys.exit('desk: ' + clean(text))
+
+
+def runs(path):
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def desks():
+    found = {}
+    for folder in FOLDERS:
+        for d in sorted(folder.glob('*')) if folder.is_dir() else []:
+            if runs(d / 'watch') and runs(d / 'yes'):
+                found.setdefault(d.name, d)
+    return found
+
+
+def clean(text):
+    """Text from strangers: nothing in it may reach the terminal as a command."""
+    text = str(text).replace('\r\n', '\n').replace('\r', '\n').replace('\t', '  ')
+    return ''.join(c for c in text if c == '\n' or c == '\u200d' or unicodedata.category(c) not in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp'))
+
+
+def parse(text):
+    """JSON, or lines such as "title: Use this?". A field goes on until the next one. "quote" comes last and takes
+    the rest: it holds what a stranger wrote, and nothing in there can pass for another field."""
+    if text.lstrip()[:1] in ('{', '['):
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            die('the result is not JSON: %s' % e)
+    item, at = {}, None
+    for line in text.strip('\n').split('\n'):
+        m = at != 'quote' and re.match(r'(id|title|note|text|quote): ?(.*)', line)
+        if m:
+            at = m.group(1)
+            if at in item:
+                die('two "%s" lines' % at)
+            item[at] = m.group(2)
+        elif at:
+            item[at] += '\n' + line
+        else:
+            die('a result starts with "title: …"')
+    return item
+
+
+def tidy(value):
+    """Cleaned once, on arrival: what is stored, what you see and what your scripts get are the same text."""
+    if isinstance(value, str):
+        return clean(value).strip()
+    if isinstance(value, list):
+        return [tidy(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    made = {clean(k).strip(): tidy(v) for k, v in value.items()}
+    return made if len(made) == len(value) else die('two fields with the same name')
+
+
+def cells(text):
+    return sum(0 if unicodedata.combining(c) or c in '\u200d\ufe0f' else 2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in text)
+
+
+def fit(text, width):
+    text = clean(text).replace('\n', ' ')
+    if cells(text) <= width:
+        return text
+    while text and cells(text) > width - 1:
+        text = text[:-1]
+    return text.rstrip() + '…' if width > 0 else ''
+
+
+def wrap(text, width, most):
+    lines = []
+    for part in clean(text).split('\n'):
+        for line in textwrap.wrap(part, max(10, width)) or ['']:
+            while cells(line) > max(10, width):   # wide letters take two cells
+                n = next(n for n in range(len(line), 0, -1) if cells(line[:n]) <= max(10, width))
+                lines, line = lines + [line[:n]], line[n:]
+            lines.append(line)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines if len(lines) <= most else lines[:max(0, most - 1)] + [fit(lines[max(0, most - 1)] + ' …', width)] if most > 0 else []
+
+
+class Desk:
+    def __init__(self, name):
+        self.name = name
+        self.dir = desks().get(name) or die('no desk called "%s". You have: %s' % (name, ', '.join(desks()) or 'none'))
+        self.state = STATE / name
+        for d in ('waiting', 'doing', 'pictures'):
+            (self.state / d).mkdir(parents=True, exist_ok=True)
+        self.words = {'title': name.replace('-', ' ').capitalize(), 'yes': 'yes', 'no': 'no', 'one': 'result', 'many': 'results'}
+        if (self.dir / 'desk.json').is_file():
+            self.words.update(json.loads((self.dir / 'desk.json').read_text()))
+        self.env = dict(os.environ, DESK=name, DESK_STATE=str(self.state), PATH=str(HERE / 'bin') + ':' + os.environ.get('PATH', '/usr/bin:/bin'))
+
+    @contextmanager
+    def held(self):
+        """One program at a time moves results: the watcher that adds, the pane that decides."""
+        with (self.state / 'queue.lock').open('a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def file(self, item, folder='waiting'):
+        return self.state / folder / (hashlib.sha256(item['id'].encode()).hexdigest()[:16] + '.json')
+
+    def write(self, item, folder='waiting'):
+        f = self.file(item, folder)
+        part = f.with_suffix('.%d-%d.part' % (os.getpid(), threading.get_ident()))
+        part.write_text(json.dumps(item, ensure_ascii=False))
+        part.replace(f)
+
+    def read(self, folder='waiting'):
+        items = []
+        for f in (self.state / folder).glob('*.json'):
+            try:
+                items.append(json.loads(f.read_text()))
+            except (OSError, ValueError):
+                pass   # taken back while we were reading
+        return sorted(items, key=lambda i: (i.get('_later', 0), i.get('_at', 0)))
+
+    def decided(self):
+        """The last word on each id: yes, no, or undone."""
+        last, log = {}, self.state / 'decided.jsonl'
+        for line in log.read_text().splitlines() if log.exists() else []:
+            try:
+                d = json.loads(line)
+                last[d['id']] = d['what']
+            except (ValueError, KeyError):
+                pass
+        return last
+
+    def log(self, item, what):
+        with (self.state / 'decided.jsonl').open('a') as f:
+            f.write(json.dumps({'id': item['id'], 'what': what, 'title': item['title'], 'at': time.strftime('%Y-%m-%dT%H:%M:%S')}, ensure_ascii=False) + '\n')
+
+    def add(self, item):
+        if not isinstance(item, dict):
+            die('a result is an object with a "title"')
+        item = {k: v for k, v in tidy(item).items() if k and not k.startswith('_')}
+        if not item.get('title'):
+            die('a result needs a "title"')
+        with self.held():
+            return self.take(item)
+
+    def take(self, item):
+        item['id'] = str(item.get('id') or hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:16])
+        if self.decided().get(item['id']) in ('yes', 'no') or self.file(item, 'doing').exists():
+            return 'already decided'
+        kept = []
+        for n, p in enumerate(item.get('pictures') or []):
+            p = {'file': p} if isinstance(p, str) else dict(p)
+            source = Path(p['file']).expanduser()
+            if not source.is_file() or source.open('rb').read(8) != b'\x89PNG\r\n\x1a\n':
+                die('not a PNG: %s' % source)
+            data = source.read_bytes()   # its name says what is in it: another picture is another result
+            copy = self.state / 'pictures' / ('%s-%d-%s.png' % (self.file(item).stem, n, hashlib.sha256(data).hexdigest()[:16]))
+            if not copy.exists():
+                copy.with_suffix('.part').write_bytes(data)
+                copy.with_suffix('.part').replace(copy)
+            kept.append(dict(p, file=str(copy)))
+        if kept:
+            item['pictures'] = kept
+        old = next((i for i in self.read() if i['id'] == item['id']), {})
+        item.update({k: v for k, v in old.items() if k in ('_later', '_at')})
+        item.setdefault('_at', time.time())
+        self.write(item)
+        for f in (self.state / 'pictures').glob(self.file(item).stem + '-*.png'):
+            if str(f) not in [p['file'] for p in kept]:
+                f.unlink(missing_ok=True)
+        return 'updated' if old else 'waiting'
+
+    def drop(self, item):
+        self.file(item).unlink(missing_ok=True)
+
+    def where(self):
+        """The session and tab this desk is open in, or two empty strings."""
+        try:
+            with (self.state / 'lock').open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return '', ''   # no pane holds it
+                except OSError:
+                    at = json.load(lock)
+            p = subprocess.run([at['rex'], '--server', at['server'], 'block', 'inspect', at['block'], '--json'], capture_output=True, text=True, timeout=5)
+            found = json.loads(p.stdout)
+            return found['session_id'], found['block']['window_id']
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            return '', ''
+
+    def run(self, script, item, what=''):
+        """One of the desk's scripts. Its last line is what the pane says."""
+        if not runs(self.dir / script):
+            return True, ''
+        try:
+            p = subprocess.run([str(self.dir / script)], input=json.dumps(item, ensure_ascii=False), text=True, cwd=str(self.dir),
+                               env=dict(self.env, DESK_DECISION=what), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        said = [l for l in p.stdout.splitlines() if l.strip()]
+        return p.returncode == 0, said[-1].strip() if said else '' if p.returncode == 0 else '%s stopped with status %d' % (script, p.returncode)
+
+
+def ink(data, rgb):
+    """An indexed PNG with every colour replaced by the theme's text colour. Its transparency stays."""
+    out, i = data[:8], 8
+    while i + 12 <= len(data):
+        size, kind = struct.unpack('>I4s', data[i:i + 8])
+        body = data[i + 8:i + 8 + size]
+        if kind == b'PLTE':
+            body = bytes(rgb) * (size // 3)
+        out += struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
+        i += 12 + size
+    return out
+
+
+class Pane:
+    ESCAPE = re.compile(rb'\x1b\[200~.*?\x1b\[201~|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[_P][^\x1b]*\x1b\\|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b[^\[\]_PO]', re.S)
+
+    def __init__(self, desk):
+        self.d, self.t = desk, sys.stdin.fileno()
+        self.fg, self.focus, self.items, self.said, self.bad = (205, 214, 232), True, [], '', False
+        self.jobs, self.past, self.now, self.lock = queue.Queue(), [], None, threading.RLock()
+        self.wake_r, self.wake_w = os.pipe()
+        self.key, self.key_at, self.deaf, self.rest, self.quiet, self.shown, self.told = None, 0, 0, 0, None, None, False
+        self.buf, self.cut = b'', False
+
+    # ---------- the screen ----------
+    def out(self, text):
+        data = text.encode('utf-8', 'replace')
+        while data:
+            data = data[os.write(1, data):]
+
+    def size(self):
+        rows, cols, x, y = struct.unpack('HHHH', fcntl.ioctl(1, termios.TIOCGWINSZ, b'\0' * 8))
+        rows, cols = rows or 24, cols or 80
+        return rows, cols, x / cols or 10, y / rows or 20
+
+    def picture(self, p, row, col, wide, high):
+        """Draws a PNG in a box of cells and says how many columns it took."""
+        try:
+            data = Path(p['file']).read_bytes()
+            w, h = struct.unpack('>II', data[16:24])
+        except (OSError, struct.error):
+            return 0
+        if p.get('ink'):
+            data = ink(data, self.fg)
+        _, _, cw, ch = self.size()
+        k = min(wide * cw / w, high * ch / h, 1.0 if not p.get('ink') else 9)
+        c, r = max(1, round(w * k / cw)), max(1, round(h * k / ch))
+        if p.get('right'):
+            col += wide - c
+        text, all_ = '\x1b[%d;%dH' % (row, col), base64.b64encode(data).decode()
+        for i in range(0, len(all_), 4096):
+            head = 'a=T,f=100,q=2,C=1,c=%d,r=%d,' % (c, r) if i == 0 else ''
+            text += '\x1b_G%sm=%d;%s\x1b\\' % (head, i + 4096 < len(all_), all_[i:i + 4096])
+        self.out(text)
+        return c
+
+    def sign(self, state, text=''):
+        kind = ':kind=permission' if state == 'blocked' else ''
+        self.out('\x1b]7501;state=%s%s:app=desk%s\x1b\\' % (state, kind, ':msg=' + base64.b64encode(clean(text).replace('\n', ' ')[:200].encode()).decode() if text else ''))
+
+    def draw(self):
+        rows, cols, _, _ = self.size()
+        item, L, W = self.items[0] if self.items else None, 3, cols - 4
+        self.out('\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[2J\x1b]10;?\x1b\\')
+        put = lambda r, c, text, style='': self.out('\x1b[%d;%dH\x1b[%sm%s\x1b[0m' % (r, c, style, text)) if 1 <= r <= rows else None
+        if item:
+            title = fit(item['title'], W)
+            self.cut = title != item['title']
+            put(2, L, title, '1')
+            note, top = clean(item.get('note') or ''), 4
+            if note and cells(title) + 3 + cells(note) <= W:
+                put(2, L + cells(title) + 3, note, '2')
+            elif note:
+                put(3, L, fit(note, W), '2')
+                top = 5
+            bottom, col = rows - 3, L
+            left = [p for p in item.get('pictures') or [] if not p.get('right')]
+            right = [p for p in item.get('pictures') or [] if p.get('right')]
+            text_w = min(W, 92)
+            if item.get('quote'):
+                own = len(wrap(item.get('text') or '', text_w, 9999))
+                for line in wrap(item['quote'], text_w, max(1, bottom - top - own if own else (bottom - top) // 2)):
+                    put(top, L, line, '2')
+                    top += 1
+                top += 1
+            if item.get('text'):
+                room = bottom - top + 1
+                self.cut = self.cut or len(wrap(item['text'], text_w, 9999)) > room
+                for line in wrap(item['text'], text_w, room):
+                    put(top, L, line)
+                    top += 1
+                top += 1
+            if left and bottom - top < 2:
+                self.cut = True
+            elif left:
+                labels = any(p.get('label') for p in left)
+                side = right and cols >= 130
+                each = ((W * 2 // 3 if side else W) - 4 * (len(left) - 1)) // len(left)
+                for p in left:
+                    took = self.picture(p, top, col, each, bottom - top + (0 if labels else 1))
+                    put(bottom, col, fit(p.get('label') or '', each), '2')
+                    self.cut = self.cut or not took
+                    col += max(took, cells(p.get('label') or '')) + 4
+                if side:
+                    room = L + W - col
+                    self.picture(right[0], top, col, room, bottom - top)
+                    label = fit(right[0].get('label') or '', room)
+                    put(bottom, L + W - cells(label), label, '2')
+        # the last line: keys, what the desk is doing, how many wait
+        c, row = L, rows - 1
+        keys = [('y', self.d.words['yes'])] if item and not self.cut else []
+        keys += [('n', self.d.words['no']), ('s', 'later')] if item else []
+        keys += [('u', 'undo')] if self.undoable() else []
+        for k, word in keys:
+            on = self.focus and item is not None or self.focus and k == 'u'
+            put(row, c, k, '7' if self.key == k else '1' if on else '2')
+            put(row, c + 2, word, '2')
+            c += 2 + cells(word) + 3
+        n = len(self.items)
+        count = '%d %s' % (n, self.d.words['one' if n == 1 else 'many']) if n else 'nothing waiting'
+        put(row, L + W - cells(count), count, '2')
+        with self.lock:
+            say = item.get('_error') if item and item.get('_error') else 'make this pane bigger to see it all, then y' if item and self.cut else self.now or self.said
+            bad = bool(item and item.get('_error')) or self.bad and not self.now
+        say = fit(say, L + W - cells(count) - 3 - c)
+        if say:
+            put(row, c, say, '31' if bad else '2')
+        self.out('\x1b[?2026l')
+
+    # ---------- decisions ----------
+    def undoable(self):
+        with self.lock:
+            if not self.past:
+                return False
+            e = self.past[-1]
+            if e['state'] == 'undoing' or e.get('undo'):
+                return False
+            return e['what'] == 'later' or e['state'] == 'queued' or runs(self.d.dir / 'undo') or e['what'] == 'no' and not runs(self.d.dir / 'no')
+
+    def decide(self, key):
+        item = self.items[0]
+        item.pop('_error', None)
+        self.said, self.bad = '', False
+        if key == 's':
+            before = item.get('_later', 0)
+            item['_later'] = time.time()
+            self.d.write(item)
+            with self.lock:
+                self.past.append({'item': item, 'what': 'later', 'state': 'done', 'before': before})
+        else:
+            what = 'yes' if key == 'y' else 'no'
+            self.d.write(item, 'doing')
+            self.d.drop(item)
+            e = {'item': item, 'what': what, 'state': 'queued'}
+            with self.lock:
+                self.past.append(e)
+            self.jobs.put(e)
+        self.items.pop(0)
+        self.deaf, self.rest = time.time() + SETTLE, time.time() + 10
+
+    def back(self, item, error=None):
+        item = {k: v for k, v in item.items() if k not in ('_error', '_later')}
+        if error:
+            item['_error'] = error
+        item['_at'] = 0 if not error else item.get('_at', 0)   # what you took back is in front of you again
+        with self.d.held():
+            self.d.write(item)
+            self.d.file(item, 'doing').unlink(missing_ok=True)
+
+    def undo(self):
+        with self.lock:
+            if not self.undoable():
+                return
+            e = self.past[-1]
+            self.said, self.bad = '', False
+            if e['what'] == 'later':
+                self.past.pop()
+                self.back(e['item'])
+            elif e['state'] == 'queued':
+                self.past.pop()
+                e['state'] = 'cancelled'
+                self.back(e['item'])
+            elif e['state'] == 'done':
+                self.d.write(e['item'], 'doing')   # if the pane closes in the middle of the undo, it comes back
+                e['state'] = 'undoing'
+                self.jobs.put(e)
+            else:
+                e['undo'] = True   # it runs now: the undo comes right after it, before anything else
+                self.now = self.now and self.now.rstrip('…') + ', then undo…'
+        self.deaf = time.time() + SETTLE
+
+    def work(self):
+        while True:
+            e = self.jobs.get()
+            while e:
+                e = self.carry(e)
+
+    def carry(self, e):
+        """Runs one decision, or its undo. Returns it again when you asked to undo it in the meantime."""
+        item, name = e['item'], fit(e['item'].get('name') or e['item']['title'], 40)
+        with self.lock:
+            if e['state'] == 'cancelled':
+                return None
+            undoing = e['state'] == 'undoing'
+            e['state'] = 'undoing' if undoing else 'running'
+            self.now = '%s: %s…' % (name, 'undoing' if undoing else 'working')
+        self.wake()
+        ok, said = self.d.run('undo' if undoing else e['what'], item, e['what'])
+        again = None
+        with self.lock:
+            self.rest = time.time() + 10
+            self.now, self.bad = None, not ok
+            self.said = said and '%s: %s' % (name, said)
+            if ok:
+                self.d.log(item, 'undone' if undoing else e['what'])
+            if undoing:
+                self.back(item) if ok else self.d.file(item, 'doing').unlink(missing_ok=True)
+                self.past.remove(e)
+            elif not ok:
+                self.past.remove(e)
+                self.back(item, said)
+            elif e.pop('undo', False):
+                e['state'], again = 'undoing', e
+            else:
+                self.d.file(item, 'doing').unlink(missing_ok=True)
+                e['state'] = 'done'
+        self.wake()
+        return again
+
+    def wake(self):
+        os.write(self.wake_w, b'.')
+
+    @staticmethod
+    def same(item):
+        """What a decision rests on: all of it but the pictures on the side and our own marks."""
+        return json.dumps(dict({k: v for k, v in item.items() if k[0] != '_'}, pictures=[p for p in item.get('pictures') or [] if not p.get('right')]), sort_keys=True)
+
+    # ---------- the loop ----------
+    def keys(self, data):
+        """The keys in what the terminal sent, without its replies, pastes and arrows."""
+        self.buf += data
+        found = b''
+        while self.buf:
+            i = self.buf.find(b'\x1b')
+            if i != 0:
+                found += self.buf if i < 0 else self.buf[:i]
+                self.buf = b'' if i < 0 else self.buf[i:]
+                continue
+            m = self.ESCAPE.match(self.buf)
+            if not m:
+                if len(self.buf) > 100000 or self.buf == b'\x1b':
+                    self.buf = b''
+                break   # the rest is on its way
+            seq, self.buf = m.group(), self.buf[m.end():]
+            if seq in (b'\x1b[I', b'\x1b[O'):
+                self.focus, self.shown = seq == b'\x1b[I', None
+                if self.focus and self.told:
+                    self.told = False
+                    self.sign('idle')
+            c = re.match(rb'\x1b\]10;rgb:([0-9a-f]+)/([0-9a-f]+)/([0-9a-f]+)', seq, re.I)
+            if c:
+                fg = tuple(int(v[:2].ljust(2, v[:1]), 16) for v in c.groups())
+                if fg != self.fg:
+                    self.fg, self.shown = fg, None
+        return found.decode('utf-8', 'ignore')
+
+    def calm(self):
+        """While nothing waits, the desk's own quiet program has the pane. Not right after a decision: you may want to undo it."""
+        want = not self.items and not self.now and time.time() > self.rest and runs(self.d.dir / 'quiet')
+        if self.quiet and self.quiet_size != self.size():
+            self.hush()   # it starts again at the new size
+        if want and not self.quiet:
+            self.out('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[2J\x1b[H')
+            self.quiet_size = _, _, w, h = self.size()
+            env = dict(self.d.env, DESK_CELL='%dx%d' % (round(w), round(h)), DESK_INK='%d,%d,%d' % self.fg)
+            self.quiet = subprocess.Popen([str(self.d.dir / 'quiet')], cwd=str(self.d.dir), env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        elif self.quiet and not want:
+            self.hush()
+        return self.quiet
+
+    def hush(self):
+        if self.quiet:
+            try:
+                os.killpg(self.quiet.pid, signal.SIGTERM)
+                self.quiet.wait(2)
+            except (ProcessLookupError, PermissionError):
+                pass
+            except subprocess.TimeoutExpired:
+                os.killpg(self.quiet.pid, signal.SIGKILL)
+            self.quiet, self.shown = None, None
+
+    def loop(self):
+        for item in self.d.read('doing'):   # the pane closed in the middle of it
+            self.back(item, 'the desk closed while this ran. Check before you press y again')
+        threading.Thread(target=self.work, daemon=True).start()
+        self.out('\x1b]10;?\x1b\\')   # the text colour, for the first picture
+        if select.select([self.t], [], [], .2)[0]:
+            self.keys(os.read(self.t, 65536))
+        signal.signal(signal.SIGWINCH, lambda *_: (setattr(self, 'shown', None), self.wake()))
+        while True:
+            had, items = len(self.items), self.d.read()
+            first, seen = (self.items[0]['id'], self.same(self.items[0])) if self.items else (None, None)
+            keep = next((i for i in items if i['id'] == first), None)
+            if keep and not any(i.get('_at') == 0 for i in items):   # what you are looking at stays in front of you
+                items.remove(keep)
+                items.insert(0, keep)
+            self.items = items
+            if items and self.same(items[0]) != seen:   # another one, or this one has changed under your finger
+                self.deaf, self.key = max(self.deaf, time.time() + SETTLE), None
+            if items and not had and not self.focus:
+                self.told = True
+                self.sign('blocked', items[0]['title'])
+            elif not items and self.told:
+                self.told = False
+                self.sign('idle')
+            if not self.calm():
+                view = (json.dumps(items[:1]), len(items), self.now, self.said, self.key, self.undoable())
+                if view != self.shown:
+                    self.shown = view
+                    self.draw()
+            wait = max(0, self.key_at + ALONE - time.time()) if self.key else 1
+            ready, _, _ = select.select([self.t, self.wake_r], [], [], wait)
+            if self.wake_r in ready:
+                os.read(self.wake_r, 4096)
+            typed = ''
+            if self.t in ready:
+                data = os.read(self.t, 65536)
+                if not data:
+                    return
+                typed = self.keys(data)
+            now = time.time()
+            if '\x03' in typed or '\x04' in typed:
+                return
+            if typed:
+                if len(typed) > 1 or self.key or now < self.deaf:
+                    self.key, self.deaf = None, now + SETTLE
+                elif typed in ('n', 's') and self.items or typed == 'y' and self.items and not self.cut or typed == 'u' and self.undoable():
+                    self.key, self.key_at = typed, now
+                else:
+                    self.deaf = now + SETTLE
+            elif self.key and now >= self.key_at + ALONE:
+                key, self.key = self.key, None
+                if key == 'u':
+                    self.undo()
+                    continue
+                with self.lock, self.d.held():
+                    fresh = next((i for i in self.d.read() if i['id'] == self.items[0]['id']), None) if self.items else None
+                    if fresh and self.same(fresh) == self.same(self.items[0]):   # still there, and still what you read
+                        self.decide(key)
+
+    def show(self):
+        if not os.isatty(0) or not os.isatty(1):
+            die('"show" needs a terminal')
+        lock = (self.d.state / 'lock').open('a+')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            die('"%s" is already open in another pane' % self.d.name)
+        lock.truncate(0)
+        lock.write(json.dumps({'block': os.environ.get('REX_BLOCK'), 'server': os.environ.get('REX_SERVER'), 'rex': shutil.which('rex')}))
+        lock.flush()
+        before = termios.tcgetattr(self.t)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+        try:
+            tty.setraw(self.t)
+            self.out('\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b]2;%s\x07' % clean(self.d.words['title']))
+            self.loop()
+        finally:
+            self.hush()
+            self.sign('clear')
+            self.out('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?25h\x1b[?1049l')
+            termios.tcsetattr(self.t, termios.TCSADRAIN, before)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return
+    what, rest = args[0], args[1:]
+    if what == 'ls':
+        for name in desks():
+            desk = Desk(name)
+            print('\t'.join((name, desk.words['title']) + desk.where()))
+        return
+    if what not in ('watch', 'show', 'add', 'waiting', 'drop'):
+        die('no command "%s". See desk --help' % what)
+    name = rest.pop(0) if len(rest) > (what == 'drop') else os.environ.get('DESK') or die('which desk?')
+    if what in ('add', 'waiting', 'drop') and os.environ.get('DESK', name) != name:
+        die('this is the watcher of "%s": it has no say in "%s"' % (os.environ['DESK'], name))
+    desk = Desk(name)
+    if what == 'watch':
+        os.chdir(desk.dir)
+        os.execve(str(desk.dir / 'watch'), [str(desk.dir / 'watch')], desk.env)
+    elif what == 'show':
+        Pane(desk).show()
+    elif what == 'add':
+        given = parse(sys.stdin.read())
+        for item in given if isinstance(given, list) else [given]:
+            print('%s: %s' % (desk.add(item), fit(str(item['title']), 200)))
+    elif what == 'waiting':
+        for item in desk.read():
+            print(json.dumps(item, ensure_ascii=False))
+    else:
+        item = next((i for i in desk.read() if i['id'] == rest[0]), None) or die('nothing waits under "%s"' % rest[0])
+        desk.drop(item)
+
+
+if __name__ == '__main__':
+    main()

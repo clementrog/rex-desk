@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""./draft <post ID>, with the reply on stdin. Who wrote the post and what it says come from the file ./posts made."""
+import json, os, subprocess, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+posts = json.loads((Path(os.environ['DESK_STATE']) / 'posts.json').read_text())
+post = posts.get(sys.argv[1] if len(sys.argv) == 2 else '') or sys.exit('./draft <post ID>, one that ./posts listed')
+text = sys.stdin.read().strip() or sys.exit('the reply is empty')
+try:
+    hours = (datetime.now(timezone.utc) - datetime.fromisoformat(post['at'].replace('Z', '+00:00'))).total_seconds() / 3600
+    note = '%d h ago' % hours if hours >= 1 else 'less than an hour ago'
+except (ValueError, TypeError):
+    note = ''
+item = {'id': post['id'], 'title': 'Reply to @%s?' % post['author'], 'note': note, 'quote': post['text'], 'text': text}
+sys.exit(subprocess.run(['desk', 'add'], input=json.dumps(item), text=True).returncode)

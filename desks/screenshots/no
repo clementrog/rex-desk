@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+import json, os, sys
+
+f = json.load(sys.stdin)['id']
+trash = os.path.expanduser('~/.Trash/' + os.path.basename(f))
+if os.path.lexists(trash):
+    sys.exit('the Trash already has one with this name')
+os.rename(f, trash)
+print('in the Trash')

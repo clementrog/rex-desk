@@ -1,0 +1,18 @@
+#!/bin/sh
+# Claude Code on top, with prompt.md. Your own ~/.config/rex-desk/replies.md is added to it: your handle, your voice, what to skip.
+mine="${XDG_CONFIG_HOME:-$HOME/.config}/rex-desk/replies.md"
+if [ ! -f "$mine" ]; then
+  mkdir -p "$(dirname "$mine")"
+  printf 'My handle on X: @\n\nHow I write: lowercase, one short line.\n' > "$mine"
+fi
+has_handle() { grep -Eq '^My handle on X: *@?[A-Za-z0-9_]{1,15} *$' "$mine"; }
+if ! has_handle; then
+  echo "Put your X handle in this file. I start as soon as it is saved:"
+  echo "$mine"
+  until has_handle; do sleep 2; done
+fi
+# It reads what strangers write, so it gets these 4 commands, and nothing that opens files, writes, sends or browses.
+exec claude --permission-mode default \
+  --allowedTools "Bash(./posts)" "Bash(./draft:*)" "Bash(desk waiting)" "Bash(desk drop:*)" \
+  --disallowedTools "Read" "Glob" "Grep" "Edit" "Write" "NotebookEdit" "WebFetch" "WebSearch" "Agent" "mcp__*" \
+  -- "/loop 30m $(cat prompt.md "$mine")"

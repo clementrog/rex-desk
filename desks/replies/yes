@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Opens X with the reply filled in. You are the one who posts it."""
+import json, os, re, shutil, subprocess, sys
+from urllib.parse import quote, urlencode
+
+item = json.load(sys.stdin)
+if not re.fullmatch(r'\d{5,25}', item['id']) or not item.get('text'):
+    sys.exit('this one has no post to answer')
+url = 'https://x.com/intent/post?' + urlencode({'in_reply_to': item['id'], 'text': item['text']}, quote_via=quote)
+rex = shutil.which('rex')
+if os.environ.get('DESK_DRY'):
+    sys.exit(print(url))
+done = rex and subprocess.run([rex, 'open', url], capture_output=True).returncode == 0
+if not done:
+    subprocess.run(['open' if sys.platform == 'darwin' else 'xdg-open', url], check=True)
+print('open in X, ready for you to post')

@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+import json, os, sys
+
+f = json.load(sys.stdin)['id']
+if os.environ['DESK_DECISION'] == 'no':
+    if os.path.lexists(f):
+        sys.exit('there is another one in its place: it is still in the Trash')
+    try:
+        os.rename(os.path.expanduser('~/.Trash/' + os.path.basename(f)), f)
+    except OSError:
+        sys.exit('macOS keeps it in the Trash: use Put Back there')
+print('back')
