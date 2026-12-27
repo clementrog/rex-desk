@@ -319,7 +319,7 @@ class Pane:
         self.fg, self.focus, self.items, self.said, self.bad = (205, 214, 232), True, [], '', False
         self.jobs, self.past, self.now, self.lock = queue.Queue(), [], None, threading.RLock()
         self.wake_r, self.wake_w = os.pipe()
-        self.deaf, self.new, self.rest, self.quiet, self.shown, self.told = 0, 0, 0, None, None, False
+        self.deaf, self.new, self.rest, self.quiet, self.shown, self.told = 0, 0, 0, None, None, None
         self.buf, self.cut, self.page, self.pictures = b'', False, None, 0   # what is on screen, the last picture's number
         self.before, self.did, self.again = ('', 0), 0, False   # the last key, when the last answer was, if a held key may have given it
         self.exact, self.since = False, 0   # the terminal tells a held key from a new press; when the script that runs started
@@ -606,9 +606,6 @@ class Pane:
             seq, self.buf = m.group(), self.buf[m.end():]
             if seq in (b'\x1b[I', b'\x1b[O'):
                 self.focus, self.shown = seq == b'\x1b[I', None
-                if self.focus and self.told:
-                    self.told = False
-                    self.sign('idle')
             k = self.KEY.match(seq)
             if k:   # a key as Rex sends it: held down it repeats, and that decides nothing
                 self.exact = True
@@ -659,7 +656,7 @@ class Pane:
             self.keys(os.read(self.t, 65536))
         signal.signal(signal.SIGWINCH, lambda *_: (setattr(self, 'shown', None), setattr(self, 'page', None), self.wake()))
         while True:
-            had, items = len(self.items), self.d.read()
+            items = self.d.read()
             first, seen = (self.items[0]['id'], self.same(self.items[0])) if self.items else (None, None)
             keep = next((i for i in items if i['id'] == first), None)
             if keep and not any(i.get('_at', 1) <= 0 for i in items):   # what you are looking at stays in front of you
@@ -668,12 +665,10 @@ class Pane:
             self.items = items
             if items and self.same(items[0]) != seen:   # another one, or this one has changed under your finger
                 self.new = time.time() + SETTLE
-            if items and not had and not self.focus:
-                self.told = True
-                self.sign('blocked', items[0]['title'])
-            elif not items and self.told:
-                self.told = False
-                self.sign('idle')
+            ask = items[0]['title'] if items else None
+            if ask != self.told:   # Rex knows what you have seen, so this stays until you have answered
+                self.told = ask
+                self.sign('blocked', ask) if ask else self.sign('idle')
             if not self.calm():
                 view = (json.dumps(items[:1]), len(items), self.working(), self.said, self.undoable())
                 if view != self.shown:

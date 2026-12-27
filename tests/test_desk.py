@@ -3,7 +3,7 @@
 
 Usage: tests/test_desk.py
 """
-import fcntl, importlib.machinery, json, os, pty, re, select, struct, subprocess, sys, tempfile, termios, threading, time
+import base64, fcntl, importlib.machinery, json, os, pty, re, select, struct, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
 
 DESK = str(Path(__file__).resolve().parents[1] / 'bin/desk')
@@ -288,8 +288,12 @@ def pictures(r):
     bad = r.desk('add', 'demo', given='{"title":"x","pictures":["/etc/hosts"]}'); assert bad.returncode and 'not a PNG' in bad.stderr
 
 def sign_on_the_tab(r):
+    b64 = lambda t: b'msg=' + base64.b64encode(t.encode())
     r.show(); r.press('\x1b[O'); r.out = b''; r.add(id='a', title='One'); r.settle(1.6)
-    assert b'7501;state=blocked:kind=permission' in r.out; r.press('\x1b[I'); assert b'7501;state=idle' in r.out
+    assert b'7501;state=blocked:kind=permission' in r.out and b64('One') in r.out; r.add(id='b', title='Two'); r.settle(1.6)
+    r.out = b''; r.press('\x1b[I'); assert b'7501' not in r.out, 'looking at it is not an answer'
+    r.press('y'); r.settle(1); assert b64('Two') in r.out and b'state=idle' not in r.out, 'the next question'
+    r.press('y'); r.settle(1); assert b'7501;state=idle' in r.out, 'nothing waits any more'
 
 def quiet_has_the_pane(r):
     (r.dir / 'quiet').write_text('#!/bin/sh\necho calm\nsleep 60\n'); (r.dir / 'quiet').chmod(0o755)
