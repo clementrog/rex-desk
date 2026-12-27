@@ -11,7 +11,7 @@ A watcher on top, a question under it. In [Rex](https://www.superlogical.com/rex
 | `s` | Later, back to the end of the line |
 | `u` | Undo, when it can be undone |
 
-A key counts only when no other key follows it, so a sentence typed in the wrong pane decides nothing.
+Every key acts at once and nothing moves: the next result is there as you press. `yes` and `no` start a quarter of a second later, so a sentence typed in this pane by mistake decides nothing. A key held down counts once.
 
 ## Install
 
@@ -22,6 +22,8 @@ git clone https://github.com/clementrog/rex-desk ~/.config/rex/plugins/desk
 printf '\nrequire("plugins.desk").setup()\n' >> ~/.config/rex/init.lua
 rex config reload
 ```
+
+If you look at another machine's sessions in Rex, install it on both. The desks you see are the ones of the machine that has the session.
 
 ## The desks that come with it
 

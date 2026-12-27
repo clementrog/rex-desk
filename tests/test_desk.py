@@ -3,7 +3,7 @@
 
 Usage: tests/test_desk.py
 """
-import fcntl, json, os, pty, re, select, struct, subprocess, sys, tempfile, termios, threading, time
+import fcntl, importlib.machinery, json, os, pty, re, select, struct, subprocess, sys, tempfile, termios, threading, time
 from pathlib import Path
 
 DESK = str(Path(__file__).resolve().parents[1] / 'bin/desk')
@@ -54,7 +54,7 @@ class Run:
             self.settle(.1)
         return what()
 
-    def press(self, keys, t=.85):
+    def press(self, keys, t=1.2):
         self.out = b''
         os.write(self.fd, keys.encode())
         self.settle(t)
@@ -104,12 +104,55 @@ def typing_decides_nothing(r):
     for c in 'yes, do it now':
         os.write(r.fd, c.encode()); r.settle(.09)
     r.settle(.9); r.press('\x1b[200~y\x1b[201~'); r.press('yy'); r.press('\x1b[A'); r.press('\x1bOy')
-    assert r.calls() == [] and len(r.waiting()) == 2, (r.calls(), r.waiting())
+    assert r.calls() == [] and r.waiting() == ['a', 'b'], (r.calls(), r.waiting())
 
 def double_press_decides_once(r):
     r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show()
-    os.write(r.fd, b'y'); r.settle(.38); os.write(r.fd, b'y'); r.settle(1)
+    os.write(r.fd, b'y'); r.settle(.12); os.write(r.fd, b'y'); r.settle(1)
     assert r.calls(1) == ['yes a'], r.calls()
+
+def keys_are_instant(r):
+    """The next question is there as you press. The script starts a moment later, unless you were typing."""
+    for i in 'abcd': r.add(id=i, title='Item ' + i)
+    r.show(); r.press('y', .05); assert r.until(lambda: 'Item b' in r.text(), .2) and r.calls() == [], (r.text(), r.calls())
+    assert r.calls(1) == ['yes a'] and r.waiting() == ['b', 'c', 'd'], (r.calls(), r.waiting())
+
+def answers_can_follow_fast(r):
+    for i in 'abcd': r.add(id=i, title='Item ' + i)
+    r.show()
+    for k in 'ynyn': r.press(k, .4)
+    assert r.calls(4) == ['yes a', 'no b', 'yes c', 'no d'] and r.waiting() == [], (r.calls(), r.waiting())
+
+def later_on_the_only_one(r):
+    r.add(id='a', title='One'); r.show(); r.press('s', .33); r.press('y', .1); assert r.calls(1) == ['yes a'], r.calls()
+
+def a_held_key_decides_once(r):
+    for i in 'abcd': r.add(id=i, title='Item ' + i)
+    r.show(); r.press('y', .4)
+    for _ in range(25): r.press('y', .035)
+    assert r.calls(1) == ['yes a'], r.calls(); r.settle(1); assert r.calls() == ['yes a'] and r.waiting() == ['b', 'c', 'd'], (r.calls(), r.waiting())
+
+def rex_says_a_key_is_held(r):
+    """Rex tells a repeat (:2) and a release (:3) from a press, however slowly the key repeats."""
+    for i in 'abcd': r.add(id=i, title='Item ' + i)
+    r.show(); r.press('\x1b[121u', .5)
+    for _ in range(4): r.press('\x1b[121;1:2u', .3)
+    r.press('\x1b[121;1:3u', .3); assert r.calls(1) == ['yes a'] and r.waiting() == ['b', 'c', 'd'], (r.calls(), r.waiting())
+    r.press('\x1b[57441;2u', .05); r.press('\x1b[57441;1:3u', .05); r.press('\x1b[110;129u', .5); assert r.calls(2)[1:] == ['no b'], r.calls()   # num lock is on
+    for c in b'yes no': r.press('\x1b[%du' % c, .09)
+    r.press('\x1b[121;9u'); r.press('\x1b[121;2u'); assert r.calls() == ['yes a', 'no b'] and r.waiting() == ['c', 'd'], (r.calls(), r.waiting())
+    r.press('\x1b[99;5u'); assert os.waitpid(r.pid, os.WNOHANG)[0] == r.pid, 'ctrl-c closes it'; r.pid = None
+
+def one_change_per_key(r):
+    """What you answered is on the last line as you press. "working" is for a script that is truly slow."""
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y', .06); assert 'One: yes' in r.text(), r.text()
+    r.settle(.7); assert 'working' not in r.text(), r.text(); assert r.calls(1) == ['yes a']; r.press('u', .06); assert 'One: taken back' in r.text(), r.text()
+
+def another_answer_right_after_undo(r):
+    """You meant no: y, u, n. The no runs after the undo, and u takes it back too."""
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y'); r.press('u', .06); r.press('n', .4)
+    assert 'Two' in r.text() and r.waiting() == ['b'], (r.text(), r.waiting())
+    assert r.calls(3) == ['yes a', 'undo a', 'no a'], r.calls(); r.settle(1.3); r.press('u'); assert r.calls(4)[3] == 'undo a' and r.waiting() == ['a', 'b'], (r.calls(), r.waiting())
 
 def failure_comes_back(r):
     r.add(id='fail1', title='Breaks'); r.show(); r.press('y')
@@ -126,10 +169,10 @@ def what_you_see_is_what_runs(r):
     given = json.loads((r.root / 'given').read_text()); assert given['text'] == 'send 50 euros' and given['title'] == 'One[31m', given
 
 def a_change_cancels_the_key(r):
-    r.add(id='a', title='One', text='first'); r.show(); r.settle(.3); os.write(r.fd, b'y'); r.settle(.05)
+    r.add(id='a', title='One', text='first'); r.show(); r.settle(.3)
     f = next((r.root / '.local/state/rex-desk/demo/waiting').glob('*.json')); i = json.loads(f.read_text()); i['text'] = 'second'; f.write_text(json.dumps(i))
-    r.settle(1.4); assert r.calls() == [] and 'second' in r.text(), (r.calls(), r.text())
-    os.write(r.fd, b'y'); r.settle(.05); r.desk('drop', 'demo', 'a'); r.settle(1); assert r.calls() == [], 'taken back under your finger'
+    os.write(r.fd, b'y'); r.settle(1.4); assert r.calls() == [] and 'second' in r.text(), (r.calls(), r.text())
+    r.desk('drop', 'demo', 'a'); os.write(r.fd, b'y'); r.settle(1); assert r.calls() == [], 'taken back under your finger'
 
 def y_needs_the_whole_text(r):
     r.add(id='a', title='Long', text='\n'.join('line %d' % n for n in range(40))); r.show()
@@ -148,7 +191,7 @@ def y_needs_the_picture(r):
 
 def another_picture_cancels_the_key(r):
     png = r.root / 'p.png'; png.write_bytes(PNG); r.add(id='a', title='One', pictures=[str(png)]); r.show(); r.settle(.3)
-    os.write(r.fd, b'y'); png.write_bytes(PNG + b'\0'); r.add(id='a', title='One', pictures=[str(png)]); r.settle(1.2); assert r.calls() == [], r.calls()
+    png.write_bytes(PNG + b'\0'); r.add(id='a', title='One', pictures=[str(png)]); os.write(r.fd, b'y'); r.settle(1.8); assert r.calls() == [], r.calls()
     assert len(list((r.root / '.local/state/rex-desk/demo/pictures').glob('*.png'))) == 1
 
 def odd_fields(r):
@@ -172,8 +215,29 @@ def replies_desk(r):
     assert go('draft', '99999', input='x').returncode and 'in_reply_to=2070000000000000001&text=thanks%2C%20i' in go('yes', input=json.dumps(i), more={'DESK_DRY': '1'}).stdout
 
 def undo_while_it_runs(r):
-    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y', .75); r.press('u', .8); assert 'then undo' in r.text(), r.text()
-    r.press('y', .6); assert r.calls(3) == ['yes a', 'undo a', 'yes b'], r.calls(); assert r.until(lambda: r.waiting() == ['a']), r.waiting()
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y', .75); r.press('u', .8); assert 'then undo' in r.text() and 'One' in r.text(), r.text()
+    assert r.calls(2) == ['yes a', 'undo a'] and r.waiting() == ['a', 'b'], (r.calls(), r.waiting())
+
+def undo_is_instant(r):
+    """The question is back before its script has run, the last answer first, and a held key takes back only one."""
+    for i in 'abc': r.add(id=i, title='Item ' + i)
+    r.show(); r.press('y'); r.press('n'); r.calls(2); r.settle(1.5)
+    r.press('u', .05); assert r.until(lambda: 'Item b' in r.text(), .8) and 'undo b' not in r.calls(), (r.text(), r.calls())
+    r.settle(.2); r.press('u', .05); assert r.until(lambda: 'Item a' in r.text(), .8) and r.waiting() == ['a', 'b', 'c'], (r.text(), r.waiting())
+    assert r.calls(4)[2:] == ['undo b', 'undo a']; r.settle(1.6)
+    for _ in 'yy': r.press('y')
+    r.calls(6); r.settle(1.5)
+    for _ in range(8): r.press('u', .05)
+    assert r.waiting() == ['b', 'c'], r.waiting()
+
+def undo_before_it_runs(r):
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y', .1); r.press('u', .6)
+    assert 'One' in r.text() and r.waiting() == ['a', 'b'] and r.calls() == [], (r.text(), r.waiting(), r.calls())
+
+def an_undo_that_fails(r):
+    (r.dir / 'undo').write_text('#!/bin/sh\nsleep .6\necho "it is gone"\nexit 1\n')
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show(); r.press('y'); r.calls(1); r.press('u', .3); assert 'One' in r.text(), r.text()
+    assert r.until(lambda: 'it is gone' in r.text()) and r.waiting() == ['b'], (r.text(), r.waiting())
 
 def closed_during_an_undo(r):
     r.add(id='a', title='One'); r.show(); r.press('y'); assert r.calls(1) == ['yes a']; r.settle(.3); r.press('u', .5)
@@ -183,7 +247,7 @@ def added_again_while_you_decide(r):
     r.add(id='a', title='One'); r.show(); stop = []
     t = [threading.Thread(target=lambda: [r.add(id='a', title='One') for _ in iter(lambda: len(stop), 1)]) for _ in range(2)]
     [x.start() for x in t]; r.press('y', 1.6); r.press('y', 1); stop.append(1); [x.join() for x in t]
-    assert r.calls(1) == ['yes a'] and r.waiting() == [], (r.calls(), r.waiting()); r.add(id='b', title='Two'); r.settle(1.2); r.press('y'); assert r.calls(2) == ['yes a', 'yes b'], r.calls()
+    assert r.calls(1) == ['yes a'] and r.waiting() == [], (r.calls(), r.waiting()); r.add(id='b', title='Two'); r.settle(1.8); r.press('y'); assert r.calls(2) == ['yes a', 'yes b'], r.calls()
 
 def a_watcher_keeps_to_its_desk(r):
     r.add(id='a', title='One'); r.env['DESK'] = 'replies'
@@ -218,7 +282,9 @@ def pictures(r):
     f = r.root / 'p.png'; f.write_bytes(PNG)
     r.add(id='a', title='Look', pictures=[{'file': str(f), 'label': 'today', 'ink': True}, {'file': str(f), 'label': 'new', 'ink': True}]); f.unlink(); r.show()
     assert r.out.count(b'\x1b_Ga=T') == 2 and 'today' in r.text(), r.text()
-    r.press('\x1b]10;rgb:1111/2222/3333\x1b\\'); assert r.out.count(b'\x1b_Ga=T') == 2, 'a new theme draws again'
+    r.press('\x1b[O'); assert not r.out.count(b'\x1b_Ga='), 'pictures that are there stay there'
+    r.press('\x1b]10;rgb:1111/2222/3333\x1b\\'); assert r.out.count(b'\x1b_Ga=T') == 2 == r.out.count(b'\x1b_Ga=d,d=I'), 'a new theme draws again'
+    r.press('\x1b[?997;2n'); assert r.out.count(b'\x1b_Ga=T') == 2, 'light or dark: all of it again'
     bad = r.desk('add', 'demo', given='{"title":"x","pictures":["/etc/hosts"]}'); assert bad.returncode and 'not a PNG' in bad.stderr
 
 def sign_on_the_tab(r):
@@ -234,9 +300,23 @@ def one_pane_per_desk(r):
     if not pid: os.execve(DESK, [DESK, 'show', 'demo'], r.env)
     time.sleep(.6); said = os.read(fd, 9999); os.waitpid(pid, 0); os.close(fd); assert b'already open' in said, said
 
+def a_closed_tab_makes_way(r):
+    """Rex keeps a closed tab running for a minute. Opening the desk again must not wait for that, nor cut what still runs."""
+    rex = r.root / 'bin/rex'; rex.parent.mkdir()
+    rex.write_text('#!/bin/sh\n[ -e "%s/closed" ] && { echo "Error: block target \\"$5\\" not found" >&2; exit 1; }\necho \'{"session_id": "session:s", "block": {"window_id": "window:w"}}\'\n' % r.root); rex.chmod(0o755)
+    r.env.update(PATH='%s:%s' % (rex.parent, os.environ['PATH']), REX_SERVER='unix:///nowhere', REX_BLOCK='block:old')
+    r.add(id='a', title='One'); r.add(id='b', title='Two'); r.show()
+    assert r.desk('ls').stdout.split('\n')[0].endswith('session:s\twindow:w\tblock:old'), r.desk('ls').stdout
+    r.press('y', .6); (r.root / 'closed').touch()   # closed while "yes" runs
+    assert 'window:w' not in r.desk('ls').stdout
+    old, fd = r.pid, r.fd; r.out = b''; r.show()
+    assert os.waitpid(old, 0)[1] == 0; os.close(fd)
+    assert 'finishing your last answer' in r.text() and 'Two' in r.text(), r.text()
+    assert r.calls(1) == ['yes a'] and r.waiting() == ['b'], (r.calls(), r.waiting())
 
-CHECKS = [(decisions, {}), (typing_decides_nothing, {}), (double_press_decides_once, {}), (failure_comes_back, {}), (strangers_text_is_harmless, {}), (what_you_see_is_what_runs, {}), (a_change_cancels_the_key, {}), (y_needs_the_whole_text, {}), (plain_lines, {}), (y_needs_the_picture, {}), (another_picture_cancels_the_key, {}), (odd_fields, {}), (wide_letters_stay_inside, {}), (replies_desk, {}), (undo_while_it_runs, {'slow': 1}), (closed_during_an_undo, {'slow': 1}), (added_again_while_you_decide, {}), (a_watcher_keeps_to_its_desk, {}), (screenshots_desk, {}), (no_undo_script, {'undo': False}),
-          (slow_work_does_not_block, {'slow': 2.2}), (closed_in_the_middle, {'slow': 3}), (pictures, {}), (sign_on_the_tab, {}), (quiet_has_the_pane, {}), (one_pane_per_desk, {})]
+
+CHECKS = [(decisions, {}), (typing_decides_nothing, {}), (double_press_decides_once, {}), (keys_are_instant, {}), (answers_can_follow_fast, {}), (later_on_the_only_one, {}), (a_held_key_decides_once, {}), (rex_says_a_key_is_held, {}), (one_change_per_key, {'slow': .4}), (another_answer_right_after_undo, {'slow': 1}), (failure_comes_back, {}), (strangers_text_is_harmless, {}), (what_you_see_is_what_runs, {}), (a_change_cancels_the_key, {}), (y_needs_the_whole_text, {}), (plain_lines, {}), (y_needs_the_picture, {}), (another_picture_cancels_the_key, {}), (odd_fields, {}), (wide_letters_stay_inside, {}), (replies_desk, {}), (undo_while_it_runs, {'slow': 2}), (undo_is_instant, {'slow': 1}), (undo_before_it_runs, {}), (an_undo_that_fails, {}), (closed_during_an_undo, {'slow': 1}), (added_again_while_you_decide, {}), (a_watcher_keeps_to_its_desk, {}), (screenshots_desk, {}), (no_undo_script, {'undo': False}),
+          (slow_work_does_not_block, {'slow': 2.2}), (closed_in_the_middle, {'slow': 3}), (pictures, {}), (sign_on_the_tab, {}), (quiet_has_the_pane, {}), (one_pane_per_desk, {}), (a_closed_tab_makes_way, {'slow': 2})]
 if len(sys.argv) > 1:   # one check, in its own process: a pseudo-terminal and threads don't mix
     check, how = CHECKS[int(sys.argv[1])]
     r = Run(**how)
